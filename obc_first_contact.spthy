@@ -1,0 +1,189 @@
+/*
+ * Peer DIDs for interoperable E2EE messaging:
+ * first contact with out-of-band binding confirmation (OBC).
+ *
+ * What is modelled
+ *   - Registration: each user has a phone number, a wallet signing key,
+ *     an envelope (key-agreement) key and a messaging identity key.
+ *     The peer DID is self-certifying: it contains the wallet key and the
+ *     envelope key, so "resolving" it just means reading them out.
+ *   - RKL (abstracted): Bob's provider RP signs "this number has this DID".
+ *     RP may be corrupted, in which case the attacker can sign any binding.
+ *   - CA: Alice sends the sealed request through the network (attacker),
+ *     and the encrypted challenge S by SMS to Bob's number.
+ *     Bob checks h and signs the approval D, which contains h.
+ *   - SMS: a channel to the owner of a phone number. The attacker can
+ *     inject SMS with any sender number (spoofing), and can read SMS for a
+ *     number if that number is compromised.
+ *
+ * What is left out (does not affect key binding)
+ *   - SP and the routing identifier's handling, expiry, RP's receipt P.
+ *   - X3DH and the Double Ratchet: replaced by a fresh session key k
+ *     carried in the sealed request and used to encrypt Bob's reply.
+ *   - HPKE is modelled as ideal public-key encryption (aenc).
+ */
+
+theory OBC_First_Contact
+begin
+
+builtins: signing, asymmetric-encryption, symmetric-encryption, hashing
+
+/* ---------- Restrictions (conditions every trace must satisfy) ---------- */
+
+// Eq(x,y) holds only if x and y are equal (used for signature checks)
+restriction Equality:
+  "All x y #i. Eq(x, y) @ #i ==> x = y"
+
+// each phone number / provider name is set up only once
+restriction Unique:
+  "All x #i #j. Unique(x) @ #i & Unique(x) @ #j ==> #i = #j"
+
+/* ---------- Registration of a user (Alice or Bob) ---------- */
+
+rule Register_User:
+  let did = <'did', pk(~skW), pk(~skE)>                     // did:peer:2 = (.A key, .E key)
+      pi  = sign(<'IMkeyAuth', did, pk(~ik)>, ~skW)         // wallet proof pi_X
+  in
+  [ Fr(~skW), Fr(~skE), Fr(~ik) ]
+  --[ Unique(<'user', $ph>), Registered($ph, did) ]->
+  [ !Owner($ph, did, ~skW, ~skE)                            // private state of the number's owner
+  , !RPRecord($ph, did, pk(~ik), pi)                        // what RP stores for this number
+  , Out(did), Out(pk(~ik)), Out(pi) ]                       // public values
+
+/* ---------- Receiving provider RP ---------- */
+
+rule RP_Setup:
+  [ Fr(~skRP) ]
+  --[ Unique(<'rp', $RP>) ]->
+  [ !RPKey($RP, ~skRP), !RPPk($RP, pk(~skRP)), Out(pk(~skRP)) ]
+
+// RKL, abstracted: an honest RP signs the binding it has on record
+rule RP_Lookup:
+  [ !RPKey($RP, skRP), !RPRecord($B, did, ik, pi) ]
+  --[ RPAnswers($RP, $B, did) ]->
+  [ Out(<$B, did, sign(<'RKLresult', $B, did>, skRP), ik, pi>) ]
+
+// a malicious RP: the attacker gets RP's signing key and can bind any DID
+rule RP_Corrupt:
+  [ !RPKey($RP, skRP) ]
+  --[ CorruptRP($RP) ]->
+  [ Out(skRP) ]
+
+/* ---------- SMS channel ---------- */
+
+// the attacker reads SMS sent to a compromised number
+rule SMS_Compromise:
+  [ SMS(ph, m) ]
+  --[ SMSCompromised(ph) ]->
+  [ Out(<ph, m>) ]
+
+// the attacker sends an SMS to any number with any sender number
+rule SMS_Spoof:
+  [ In(<ph, sender, m>) ]
+  --[ SMSSpoofed(ph) ]->
+  [ SMS(ph, <sender, m>) ]
+
+/* ---------- Contact Approval ---------- */
+
+// Steps 1-4: Alice checks the RKL result, sends the sealed request
+// through the providers and the encrypted challenge by SMS.
+rule Alice_Start:
+  let didB = <'did', pkWB, pkEB>                            // the DID Alice received
+      F    = <'CArequest', ~q, didA, didB>                  // contact request
+      hh   = h(<'OBCcommit', ~n, $A, $B, didA, didB>)       // commitment h
+  in
+  [ !Owner($A, didA, skWA, skEA)                            // Alice's own keys
+  , !RPPk($RP, pkRP)
+  , In(<$B, didB, sigRP, ikB, piB>)                         // RKL result for Bob's number
+  , Fr(~q), Fr(~n), Fr(~k) ]
+  --[ Eq(verify(sigRP, <'RKLresult', $B, didB>, pkRP), true)        // RP's signature
+    , Eq(verify(piB, <'IMkeyAuth', didB, ikB>, pkWB), true)         // wallet proof
+    , AliceStarts($A, $B, didB, ~q)
+    , ChallengeSecret($B, ~n) ]->
+  [ Out(<~q, aenc(<F, sign(F, skWA), ~k>, pkEB)>)           // (q, C_B) via SP and RP
+  , SMS($B, <$A, aenc(<~q, ~n, hh>, pkEB)>)                 // S by SMS to ph_B
+  , AliceWait($A, $B, didB, pkWB, ~q, F, hh, ~k) ]
+
+// Steps 5-7: Bob opens the request and the SMS, checks h, signs D.
+rule Bob_Approve:
+  let didB = <'did', pk(~skW), pk(~skE)>                    // Bob's own DID
+      didA = <'did', pkWA, pkEA>
+      F    = <'CArequest', q, didA, didB>
+      hh   = h(<'OBCcommit', n, phA, $B, didA, didB>)       // recomputed by Bob
+      D    = <'CAapproval', q, h(F), hh>
+  in
+  [ !Owner($B, didB, ~skW, ~skE)
+  , In(<q, aenc(<F, sigF, k>, pk(~skE))>)                   // sealed request names Bob's own DID
+  , SMS($B, <phA, aenc(<q, n, hh>, pk(~skE))>) ]            // SMS opens and h matches
+  --[ Eq(verify(sigF, F, pkWA), true)                       // Alice's wallet signature on F
+    , BobApproves($B, didB, phA, didA, q, hh) ]->
+  [ Out(<q, senc(<D, sign(D, ~skW)>, k)>) ]                 // (q, c_1) back via RP and SP
+
+// Step 8: Alice accepts if Bob's wallet signed D with her q, H(F) and h.
+rule Alice_Accept:
+  let D = <'CAapproval', q, h(F), hh> in
+  [ AliceWait(A, B, didB, pkWB, q, F, hh, k)
+  , In(<q, senc(<D, sigD>, k)>) ]
+  --[ Eq(verify(sigD, D, pkWB), true)
+    , AliceAccepts(A, B, didB, q, hh, k) ]->
+  [ ]
+
+/* ---------- Properties ---------- */
+
+// 1. Sanity check: an honest run can complete.
+lemma executable:
+  exists-trace
+  "Ex A B did q hh k #i.
+      AliceAccepts(A, B, did, q, hh, k) @ #i
+    & not (Ex R #j. CorruptRP(R) @ #j)
+    & not (Ex P #j. SMSCompromised(P) @ #j)
+    & not (Ex P #j. SMSSpoofed(P) @ #j)"
+
+// 2. Main result (R2): if Alice accepts a DID for Bob's number, it is the
+//    DID that the owner of that number registered -- even if RP is
+//    malicious -- unless the SMS for Bob's number was compromised.
+lemma key_binding:
+  "All A B did q hh k #i.
+      AliceAccepts(A, B, did, q, hh, k) @ #i
+  ==> (Ex #j. Registered(B, did) @ #j)
+    | (Ex #c. SMSCompromised(B) @ #c)"
+
+// 3. Agreement: Bob (the owner of the number) approved this very request,
+//    for this q and this h, with Alice's phone number, before Alice accepted.
+lemma bob_approved:
+  "All A B did q hh k #i.
+      AliceAccepts(A, B, did, q, hh, k) @ #i
+  ==> (Ex didA #j. BobApproves(B, did, A, didA, q, hh) @ #j & #j < #i)
+    | (Ex #c. SMSCompromised(B) @ #c)"
+
+// 4. Two independent channels: breaking key binding needs BOTH a
+//    malicious RP AND a compromised SMS channel for Bob's number.
+lemma two_channels:
+  "All A B did q hh k #i.
+      AliceAccepts(A, B, did, q, hh, k) @ #i
+  ==> (Ex #j. Registered(B, did) @ #j)
+    | ((Ex #c. SMSCompromised(B) @ #c) & (Ex R #r. CorruptRP(R) @ #r))"
+
+// 5. The challenge n stays secret unless Bob's SMS is compromised.
+lemma challenge_secret:
+  "All B n #i.
+      ChallengeSecret(B, n) @ #i
+  ==> not (Ex #j. K(n) @ #j)
+    | (Ex #c. SMSCompromised(B) @ #c)"
+
+// 6. (R1) The session key of an accepted run stays secret.
+lemma session_key_secret:
+  "All A B did q hh k #i.
+      AliceAccepts(A, B, did, q, hh, k) @ #i
+  ==> not (Ex #j. K(k) @ #j)
+    | (Ex #c. SMSCompromised(B) @ #c)"
+
+// 7. The limit (expected to find an attack): with a malicious RP and a
+//    compromised SMS channel, Alice can accept a DID Bob never registered.
+lemma attack_when_both_compromised:
+  exists-trace
+  "Ex A B did q hh k #i.
+      AliceAccepts(A, B, did, q, hh, k) @ #i
+    & not (Ex #j. Registered(B, did) @ #j)"
+
+end
